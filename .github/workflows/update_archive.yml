@@ -1,0 +1,45 @@
+name: Update Substack Archive
+
+on:
+  schedule:
+    - cron: "0 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "sync (latest 50) or full (all articles)"
+        type: choice
+        default: "sync"
+        options:
+          - sync
+          - full
+
+permissions:
+  contents: write
+
+concurrency:
+  group: substack-archive
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install --quiet curl_cffi
+
+      - name: Fetch Substack Articles
+        env:
+          SUBSTACK_URL: "https://thepenguinnews.substack.com"
+        run: python fetch_substack.py --${{ inputs.mode || 'sync' }}
+
+      - name: Commit articles.json
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add articles.json
+          git diff --staged --quiet || (git commit -m "Update Substack archive" && git pull --rebase && git push)
