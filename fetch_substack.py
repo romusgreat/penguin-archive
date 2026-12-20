@@ -98,7 +98,7 @@ def clean_html(raw):
     return re.sub(r"\s+", " ", text).strip()
 
 
-def request_with_retry(url, params=None, accept=None):
+def request_with_retry(url, params=None, accept=None, allow_400=False):
     headers = {"Accept-Language": "ar,en-US;q=0.9,en;q=0.8"}
     if accept:
         headers["Accept"] = accept
@@ -113,6 +113,8 @@ def request_with_retry(url, params=None, accept=None):
                 timeout=30,
             )
             if r.status_code == 200:
+                return r
+            if allow_400 and r.status_code == 400:
                 return r
             if r.status_code in (429, 500, 502, 503, 504):
                 wait = 5 * (attempt + 1)
@@ -136,6 +138,7 @@ def parse_api_post(p):
     subtitle = (p.get("subtitle") or p.get("description") or "").strip()
     snippet = clean_html(p.get("truncated_body_text") or "")[:320]
     url = p.get("canonical_url") or f"{SUBSTACK_URL}/p/{p.get('slug', '')}"
+    section = (p.get("section_name") or "").strip()
 
     authors = [
         b.get("name", "").strip()
@@ -148,7 +151,7 @@ def parse_api_post(p):
         if isinstance(t, dict) and t.get("name")
     ]
 
-    combined = f"{title} {subtitle} {' '.join(tags)} {snippet}"
+    combined = f"{title} {subtitle} {section} {' '.join(tags)} {snippet}"
     regions, topics = classify_text(combined)
 
     return {
@@ -160,41 +163,101 @@ def parse_api_post(p):
         "year": date_str[:4] if len(date_str) >= 4 else "",
         "month_day": date_str[5:10] if len(date_str) >= 10 else "",
         "image": p.get("cover_image") or "",
+        "section": section,
         "authors": authors,
         "tags": tags,
         "regions": regions,
         "topics": topics,
         "wordcount": p.get("wordcount") or 0,
+        "reactions": p.get("reaction_count") or 0,
         "snippet": snippet,
     }
 
 
+def extract_page(data):
+    if isinstance(data, dict):
+        return data.get("posts") or [], data.get("nextCursor")
+    if isinstance(data, list):
+        return data, None
+    return [], None
+
+
 def fetch_via_api(full=False):
+    url = f"{SUBSTACK_URL}/api/v1/archive"
+    accept = "application/json, text/plain, */*"
     articles = []
-    offset = 0
-    limit = 50
+    seen_ids = set()
+    cursor_param = None
+    page_num = 1
+    max_pages = 500 if full else 2
 
-    while True:
-        url = f"{SUBSTACK_URL}/api/v1/archive"
-        params = {"sort": "new", "offset": offset, "limit": limit}
-        resp = request_with_retry(
-            url, params=params, accept="application/json, text/plain, */*"
-        )
-        batch = resp.json()
+    resp = request_with_retry(url, params={"sort": "new", "limit": 12}, accept=accept)
+    batch, next_cursor = extract_page(resp.json())
 
-        if not isinstance(batch, list) or len(batch) == 0:
+    for item in batch:
+        art = parse_api_post(item)
+        if art["id"] not in seen_ids:
+            seen_ids.add(art["id"])
+            articles.append(art)
+
+    print(f"Page {page_num}: fetched {len(articles)} articles...", flush=True)
+
+    while next_cursor and page_num < max_pages:
+        page_num += 1
+        time.sleep(0.4)
+
+        if cursor_param is None:
+            debug_results = []
+            found = False
+            for candidate in ("cursor", "offset", "after"):
+                r = request_with_retry(
+                    url,
+                    params={"sort": "new", "limit": 12, candidate: next_cursor},
+                    accept=accept,
+                    allow_400=True,
+                )
+                if r.status_code == 200:
+                    cand_batch, cand_cursor = extract_page(r.json())
+                    new_items = [
+                        p for p in cand_batch
+                        if str(p.get("id") or p.get("slug")) not in seen_ids
+                    ]
+                    if new_items:
+                        cursor_param = candidate
+                        batch, next_cursor = cand_batch, cand_cursor
+                        found = True
+                        print(f"Detected pagination param: '{cursor_param}'", flush=True)
+                        break
+                    debug_results.append(f"{candidate}=200(duplicate)")
+                else:
+                    debug_results.append(f"{candidate}={r.status_code}({r.text[:80]})")
+
+            if not found:
+                raise RuntimeError(f"Could not paginate with nextCursor: {', '.join(debug_results)}")
+        else:
+            r = request_with_retry(
+                url,
+                params={"sort": "new", "limit": 12, cursor_param: next_cursor},
+                accept=accept,
+            )
+            batch, next_cursor = extract_page(r.json())
+
+        if not batch:
             break
 
+        added_here = 0
         for item in batch:
-            articles.append(parse_api_post(item))
+            art = parse_api_post(item)
+            if art["id"] not in seen_ids:
+                seen_ids.add(art["id"])
+                articles.append(art)
+                added_here += 1
 
-        print(f"Fetched {len(articles)} articles (offset={offset})...", flush=True)
+        if page_num % 5 == 0 or added_here == 0 or not next_cursor:
+            print(f"Page {page_num}: total {len(articles)} articles (last date: {articles[-1]['date']})...", flush=True)
 
-        if not full or len(batch) < limit:
+        if added_here == 0:
             break
-
-        offset += limit
-        time.sleep(0.8)
 
     return articles
 
@@ -241,11 +304,13 @@ def fetch_via_rss():
             "year": date_str[:4] if len(date_str) >= 4 else "",
             "month_day": date_str[5:10] if len(date_str) >= 10 else "",
             "image": image,
+            "section": "",
             "authors": authors,
             "tags": [],
             "regions": regions,
             "topics": topics,
             "wordcount": wordcount,
+            "reactions": 0,
             "snippet": snippet,
         })
     print(f"Fetched {len(articles)} articles via RSS.", flush=True)
@@ -268,7 +333,7 @@ def main():
     args = parser.parse_args()
 
     full_mode = args.full or not os.path.exists(OUTPUT_FILE)
-    print(f"Starting Substack fetch | mode={'FULL' if full_mode else 'SYNC'} | url={SUBSTACK_URL}")
+    print(f"Starting Substack fetch v2 | mode={'FULL' if full_mode else 'SYNC'} | url={SUBSTACK_URL}")
 
     existing_map = load_existing()
 
@@ -286,7 +351,7 @@ def main():
         if url not in existing_map:
             existing_map[url] = art
             added += 1
-        elif full_mode or (art.get("wordcount", 0) >= existing_map[url].get("wordcount", 0)):
+        elif full_mode:
             existing_map[url] = art
 
     all_articles = sorted(
