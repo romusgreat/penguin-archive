@@ -30,7 +30,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - run: pip install --quiet requests
+    - run: pip install --quiet curl_cffi
 
       - name: Fetch Substack Articles
         env:
